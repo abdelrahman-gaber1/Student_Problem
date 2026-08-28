@@ -260,7 +260,7 @@
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
 import {
-  getFirestore, doc, getDoc, setDoc, updateDoc,
+  getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
   collection, getDocs
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
@@ -276,12 +276,19 @@ const fbApp = initializeApp(firebaseConfig);
 const db = getFirestore(fbApp);
 
 const ADMIN_PASSWORD = "admin123"; // غيّرها لو حبيت
+const LS_STUDENT_KEY = "tasupport_student_id";
+const LS_TA_KEY = "tasupport_ta_id";
 
-let config = { courses: [], tas: [] };
+let config = { courses: [] };
+let tas = [];
+let students = [];
 let tickets = [];
 let currentTab = "student";
-let studentSubtab = "new";
+let studentSubtab = "new";        // 'new' | 'mine'  (when logged in)
+let studentAuthMode = "login";    // 'login' | 'signup' (when logged out)
+let taAuthMode = "login";         // 'login' | 'signup' (when logged out)
 let selectedTaId = null;
+let selectedStudentId = null;
 let adminAuthed = false;
 let taFilterCourse = "";
 
@@ -293,7 +300,7 @@ async function loadConfig(){
   try{
     const snap = await getDoc(doc(db, "meta", "config"));
     if(snap.exists()) config = snap.data();
-    else config = { courses: [], tas: [] };
+    else config = { courses: [] };
   }catch(e){ console.error("loadConfig failed", e); }
 }
 async function saveConfig(){
@@ -313,6 +320,29 @@ async function addTicketDoc(ticket){
 async function updateTicketDoc(ticketId, patch){
   await updateDoc(doc(db, "tickets", ticketId), patch);
 }
+async function loadTAs(){
+  try{
+    const snap = await getDocs(collection(db, "tas"));
+    tas = snap.docs.map(d => d.data());
+  }catch(e){ console.error("loadTAs failed", e); }
+}
+async function addTaDoc(ta){ await setDoc(doc(db, "tas", ta.id), ta); }
+async function updateTaDoc(taId, patch){ await updateDoc(doc(db, "tas", taId), patch); }
+async function deleteTaDoc(taId){ await deleteDoc(doc(db, "tas", taId)); }
+async function loadStudents(){
+  try{
+    const snap = await getDocs(collection(db, "students"));
+    students = snap.docs.map(d => d.data());
+  }catch(e){ console.error("loadStudents failed", e); }
+}
+async function addStudentDoc(student){ await setDoc(doc(db, "students", student.id), student); }
+
+// ---------- password hashing (SHA-256, client-side) ----------
+async function hashPassword(pw){
+  const enc = new TextEncoder().encode(pw);
+  const buf = await crypto.subtle.digest('SHA-256', enc);
+  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
 
 function genId(prefix){
   return prefix + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2,6);
@@ -329,6 +359,9 @@ function fmtDate(iso){
 }
 function esc(s){
   const d = document.createElement('div'); d.innerText = s == null ? "" : s; return d.innerHTML;
+}
+function isValidEmail(e){
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 }
 function icon(name){
   const icons = {
@@ -365,21 +398,128 @@ function render(){
 
 // ===================== STUDENT =====================
 function renderStudent(){
+  if(!selectedStudentId){ renderStudentAuth(); return; }
+  renderStudentDashboard();
+}
+
+function renderStudentAuth(){
   panel.innerHTML = `
     <div class="subtabs">
+      <button id="saLogin" class="${studentAuthMode==='login'?'active':''}">تسجيل الدخول</button>
+      <button id="saSignup" class="${studentAuthMode==='signup'?'active':''}">حساب جديد</button>
+    </div>
+    <div id="studentAuthBody"></div>
+  `;
+  document.getElementById('saLogin').onclick = ()=>{ studentAuthMode='login'; renderStudentAuth(); };
+  document.getElementById('saSignup').onclick = ()=>{ studentAuthMode='signup'; renderStudentAuth(); };
+
+  const body = document.getElementById('studentAuthBody');
+  if(studentAuthMode === 'login'){
+    body.innerHTML = `
+      <h2 class="section-title">تسجيل الدخول</h2>
+      <p class="section-sub">ادخل بإيميلك وكلمة السر</p>
+      <div class="login-box">
+        <label style="text-align:right;">الإيميل</label>
+        <input type="text" id="stuLoginEmail" placeholder="example@email.com">
+        <label style="text-align:right;">كلمة السر</label>
+        <input type="password" id="stuLoginPass" placeholder="كلمة السر">
+        <button class="btn" id="stuLoginBtn">دخول</button>
+        <div id="stuLoginMsg"></div>
+      </div>
+    `;
+    const doLogin = async ()=>{
+      const email = document.getElementById('stuLoginEmail').value.trim().toLowerCase();
+      const pass = document.getElementById('stuLoginPass').value;
+      const msg = document.getElementById('stuLoginMsg');
+      if(!email || !pass){ msg.innerHTML = `<div class="msg-inline err">اكتب الإيميل وكلمة السر</div>`; return; }
+      const btn = document.getElementById('stuLoginBtn');
+      btn.disabled = true; btn.textContent = "جاري الدخول...";
+      await loadStudents();
+      const hash = await hashPassword(pass);
+      const match = students.find(s => s.email === email && s.password === hash);
+      btn.disabled = false; btn.textContent = "دخول";
+      if(!match){ msg.innerHTML = `<div class="msg-inline err">الإيميل أو كلمة السر غلط</div>`; return; }
+      selectedStudentId = match.id;
+      localStorage.setItem(LS_STUDENT_KEY, match.id);
+      studentSubtab = 'new';
+      render();
+    };
+    document.getElementById('stuLoginBtn').onclick = doLogin;
+    document.getElementById('stuLoginPass').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
+  } else {
+    body.innerHTML = `
+      <h2 class="section-title">حساب جديد</h2>
+      <p class="section-sub">اعمل حساب عشان تبعت مشاكلك وتتابعها بسهولة</p>
+      <div class="login-box">
+        <label style="text-align:right;">الاسم</label>
+        <input type="text" id="stuSignName" placeholder="اسمك بالكامل">
+        <label style="text-align:right;">الإيميل</label>
+        <input type="text" id="stuSignEmail" placeholder="example@email.com">
+        <label style="text-align:right;">كلمة السر</label>
+        <input type="password" id="stuSignPass" placeholder="6 أحرف على الأقل">
+        <button class="btn" id="stuSignBtn">إنشاء الحساب</button>
+        <div id="stuSignMsg"></div>
+      </div>
+    `;
+    document.getElementById('stuSignBtn').onclick = async ()=>{
+      const name = document.getElementById('stuSignName').value.trim();
+      const email = document.getElementById('stuSignEmail').value.trim().toLowerCase();
+      const pass = document.getElementById('stuSignPass').value;
+      const msg = document.getElementById('stuSignMsg');
+      if(!name || !email || !pass){ msg.innerHTML = `<div class="msg-inline err">لازم تملأ كل الخانات</div>`; return; }
+      if(!isValidEmail(email)){ msg.innerHTML = `<div class="msg-inline err">اكتب إيميل صحيح</div>`; return; }
+      if(pass.length < 6){ msg.innerHTML = `<div class="msg-inline err">كلمة السر لازم 6 أحرف على الأقل</div>`; return; }
+      const btn = document.getElementById('stuSignBtn');
+      btn.disabled = true; btn.textContent = "جاري الإنشاء...";
+      await loadStudents();
+      if(students.some(s=>s.email===email)){
+        msg.innerHTML = `<div class="msg-inline err">فيه حساب بالإيميل ده خلاص، جرب تسجل دخول</div>`;
+        btn.disabled = false; btn.textContent = "إنشاء الحساب";
+        return;
+      }
+      const hash = await hashPassword(pass);
+      const student = { id: genId('s'), name, email, password: hash, createdAt: new Date().toISOString() };
+      try{
+        await addStudentDoc(student);
+        students.push(student);
+        selectedStudentId = student.id;
+        localStorage.setItem(LS_STUDENT_KEY, student.id);
+        studentSubtab = 'new';
+        render();
+      }catch(e){
+        msg.innerHTML = `<div class="msg-inline err">حصل خطأ، حاول تاني</div>`;
+        btn.disabled = false; btn.textContent = "إنشاء الحساب";
+      }
+    };
+  }
+}
+
+function renderStudentDashboard(){
+  const student = students.find(s=>s.id===selectedStudentId);
+  if(!student){ selectedStudentId=null; localStorage.removeItem(LS_STUDENT_KEY); renderStudentAuth(); return; }
+
+  panel.innerHTML = `
+    <div class="row-top" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <h2 class="section-title" style="margin:0;">أهلاً، ${esc(student.name)}</h2>
+      <button class="btn secondary small" id="stuLogout" style="margin-top:0;">تسجيل خروج</button>
+    </div>
+    <div class="subtabs">
       <button id="stNew" class="${studentSubtab==='new'?'active':''}">مشكلة جديدة</button>
-      <button id="stTrack" class="${studentSubtab==='track'?'active':''}">تتبع مشكلة سابقة</button>
+      <button id="stMine" class="${studentSubtab==='mine'?'active':''}">مشاكلي</button>
     </div>
     <div id="studentBody"></div>
   `;
-  document.getElementById('stNew').onclick = ()=>{ studentSubtab='new'; renderStudent(); };
-  document.getElementById('stTrack').onclick = ()=>{ studentSubtab='track'; renderStudent(); };
+  document.getElementById('stuLogout').onclick = ()=>{
+    selectedStudentId = null; localStorage.removeItem(LS_STUDENT_KEY); render();
+  };
+  document.getElementById('stNew').onclick = ()=>{ studentSubtab='new'; renderStudentDashboard(); };
+  document.getElementById('stMine').onclick = ()=>{ studentSubtab='mine'; renderStudentDashboard(); };
 
   const body = document.getElementById('studentBody');
 
   if(studentSubtab === 'new'){
     if(config.courses.length === 0){
-      body.innerHTML = `<div class="empty-state">لسه مفيش مواد مضافة. لازم الإدارة تضيف المواد والمعيدين الأول.</div>`;
+      body.innerHTML = `<div class="empty-state">لسه مفيش مواد مضافة. لازم الإدارة تضيف المواد الأول.</div>`;
       return;
     }
     body.innerHTML = `
@@ -396,9 +536,6 @@ function renderStudent(){
       <select id="taSelect" disabled>
         <option value="">اختار المادة الأول</option>
       </select>
-
-      <label>اسمك (اختياري)</label>
-      <input type="text" id="studentName" placeholder="مثال: أحمد محمد">
 
       <label>أهمية المشكلة</label>
       <select id="urgencySelect">
@@ -428,7 +565,7 @@ function renderStudent(){
 
     courseSelect.onchange = ()=>{
       const cid = courseSelect.value;
-      const availableTas = config.tas.filter(t=>t.courseIds.includes(cid));
+      const availableTas = tas.filter(t=>t.courseIds.includes(cid));
       if(!cid){
         taSelect.disabled = true;
         taSelect.innerHTML = `<option value="">اختار المادة الأول</option>`;
@@ -445,7 +582,6 @@ function renderStudent(){
     document.getElementById('submitTicket').onclick = async ()=>{
       const cid = courseSelect.value;
       const tid = taSelect.value;
-      const name = document.getElementById('studentName').value.trim();
       const msg = document.getElementById('studentMsg').value.trim();
       const urgency = document.getElementById('urgencySelect').value;
       const msgArea = document.getElementById('submitMsgArea');
@@ -466,7 +602,8 @@ function renderStudent(){
         code: genTicketCode(),
         courseId: cid,
         taId: tid,
-        studentName: name || "بدون اسم",
+        studentId: student.id,
+        studentName: student.name,
         message: msg,
         urgency: urgency,
         reply: "",
@@ -479,21 +616,10 @@ function renderStudent(){
         await addTicketDoc(ticket);
         document.getElementById('ticketResult').innerHTML = `
           <div class="code-display">
-            <div>تم إرسال مشكلتك بنجاح ✅ احتفظ بالكود ده عشان تتابع بيه الرد:</div>
-            <div class="big-code" id="newTicketCode">${ticket.code}</div>
-            <button class="copy-btn" id="copyCodeBtn">${icon('copy')} نسخ الكود</button>
+            <div>تم إرسال مشكلتك بنجاح ✅ تقدر تتابع الرد من تاب "مشاكلي"</div>
           </div>
         `;
-        document.getElementById('copyCodeBtn').onclick = (e)=>{
-          navigator.clipboard.writeText(ticket.code).then(()=>{
-            const b = e.currentTarget;
-            b.classList.add('copied');
-            b.innerHTML = `${icon('copy')} اتنسخ ✓`;
-            setTimeout(()=>{ b.classList.remove('copied'); b.innerHTML = `${icon('copy')} نسخ الكود`; }, 2000);
-          });
-        };
         courseSelect.value=""; taSelect.innerHTML=`<option value="">اختار المادة الأول</option>`; taSelect.disabled=true;
-        document.getElementById('studentName').value="";
         document.getElementById('studentMsg').value="";
         document.getElementById('urgencySelect').value="normal";
         charCounter.textContent = "0 حرف (لازم 15 على الأقل)";
@@ -506,82 +632,147 @@ function renderStudent(){
     };
 
   } else {
+    const myTickets = tickets.filter(t=>t.studentId===student.id)
+      .sort((a,b)=> new Date(b.createdAt)-new Date(a.createdAt));
     body.innerHTML = `
-      <h2 class="section-title">تتبع مشكلة</h2>
-      <p class="section-sub">اكتب كود التذكرة اللي اتبعتلك بعد الإرسال</p>
-      <label>كود التذكرة</label>
-      <input type="text" id="trackCode" placeholder="مثال: TCK-A3F9">
-      <button class="btn" id="trackBtn">دور على الرد</button>
-      <div id="trackResult" class="tracking-result"></div>
+      <div class="toolbar-row">
+        <h2 class="section-title" style="margin:0;">مشاكلي</h2>
+        <button class="refresh-btn" id="stuRefreshBtn">${icon('refresh')} تحديث</button>
+      </div>
+      <div id="myTicketsList"></div>
     `;
-    const doTrack = async ()=>{
-      const code = document.getElementById('trackCode').value.trim().toUpperCase();
-      const result = document.getElementById('trackResult');
+    document.getElementById('stuRefreshBtn').onclick = async (e)=>{
+      const b = e.currentTarget;
+      b.classList.add('spinning');
       await loadTickets();
-      const t = tickets.find(x=>x.code === code);
-      if(!t){
-        result.innerHTML = `<div class="msg-inline err">مفيش تذكرة بالكود ده، تأكد إنك كتبته صح</div>`;
-        return;
-      }
-      const course = config.courses.find(c=>c.id===t.courseId);
-      const ta = config.tas.find(x=>x.id===t.taId);
-      result.innerHTML = `
-        <div class="ticket-card ${t.status==='answered'?'answered':''}">
-          <div class="row-top">
-            <div>
-              <span class="ticket-code">${t.code}</span>
-              ${t.urgency==='urgent' ? `<span class="urgent-badge">⚡ عاجل</span>` : ''}
-              <div class="ticket-meta">${esc(course?course.name:'')} · المعيد: ${esc(ta?ta.name:'')} · ${fmtDate(t.createdAt)}</div>
-            </div>
-            <div class="stamp ${t.status==='answered'?'answered':''}">${t.status==='answered'?'تم الرد':'قيد الانتظار'}</div>
-          </div>
-          <div class="ticket-msg">${esc(t.message)}</div>
-          ${t.reply ? `<div class="ticket-reply"><b>رد المعيد:</b><br>${esc(t.reply)}</div>` : `<div class="hint">لسه المعيد ما ردش على مشكلتك، حاول تاني بعدين.</div>`}
-        </div>
-      `;
+      setTimeout(()=>{ renderStudentDashboard(); }, 300);
     };
-    document.getElementById('trackBtn').onclick = doTrack;
-    document.getElementById('trackCode').addEventListener('keydown', e=>{
-      if(e.key==='Enter') doTrack();
-    });
+    const listWrap = document.getElementById('myTicketsList');
+    if(myTickets.length===0){
+      listWrap.innerHTML = `<div class="empty-state">لسه ما بعتش أي مشكلة، روح تاب "مشكلة جديدة"</div>`;
+    }else{
+      listWrap.innerHTML = myTickets.map(t=>{
+        const course = config.courses.find(c=>c.id===t.courseId);
+        const ta = tas.find(x=>x.id===t.taId);
+        return `
+          <div class="ticket-card ${t.status==='answered'?'answered':''}">
+            <div class="row-top">
+              <div>
+                <span class="ticket-code">${t.code}</span>
+                ${t.urgency==='urgent' ? `<span class="urgent-badge">⚡ عاجل</span>` : ''}
+                <div class="ticket-meta">${esc(course?course.name:'')} · المعيد: ${esc(ta?ta.name:'')} · ${fmtDate(t.createdAt)}</div>
+              </div>
+              <div class="stamp ${t.status==='answered'?'answered':''}">${t.status==='answered'?'تم الرد':'قيد الانتظار'}</div>
+            </div>
+            <div class="ticket-msg">${esc(t.message)}</div>
+            ${t.reply ? `<div class="ticket-reply"><b>رد المعيد:</b><br>${esc(t.reply)}</div>` : `<div class="hint">لسه المعيد ما ردش، حاول تحدّث الصفحة بعدين.</div>`}
+          </div>
+        `;
+      }).join('');
+    }
   }
 }
 
 // ===================== TA =====================
 function renderTA(){
-  if(!selectedTaId){
-    panel.innerHTML = `
+  if(!selectedTaId){ renderTaAuth(); return; }
+  renderTaDashboard();
+}
+
+function renderTaAuth(){
+  panel.innerHTML = `
+    <div class="subtabs">
+      <button id="taLoginTab" class="${taAuthMode==='login'?'active':''}">تسجيل الدخول</button>
+      <button id="taSignupTab" class="${taAuthMode==='signup'?'active':''}">حساب جديد</button>
+    </div>
+    <div id="taAuthBody"></div>
+  `;
+  document.getElementById('taLoginTab').onclick = ()=>{ taAuthMode='login'; renderTaAuth(); };
+  document.getElementById('taSignupTab').onclick = ()=>{ taAuthMode='signup'; renderTaAuth(); };
+
+  const body = document.getElementById('taAuthBody');
+  if(taAuthMode === 'login'){
+    body.innerHTML = `
       <h2 class="section-title">دخول المعيد</h2>
-      <p class="section-sub">ادخل باسم المستخدم وكلمة السر اللي الإدارة عملتهملك</p>
+      <p class="section-sub">ادخل بإيميلك وكلمة السر</p>
       <div class="login-box">
-        <label style="text-align:right;">اسم المستخدم</label>
-        <input type="text" id="taUsername" placeholder="اسم المستخدم">
+        <label style="text-align:right;">الإيميل</label>
+        <input type="text" id="taLoginEmail" placeholder="example@email.com">
         <label style="text-align:right;">كلمة السر</label>
-        <input type="password" id="taPassword" placeholder="كلمة السر">
+        <input type="password" id="taLoginPass" placeholder="كلمة السر">
         <button class="btn" id="taLoginBtn">دخول</button>
         <div id="taLoginMsg"></div>
       </div>
     `;
-    const doLogin = ()=>{
-      const u = document.getElementById('taUsername').value.trim();
-      const p = document.getElementById('taPassword').value;
+    const doLogin = async ()=>{
+      const email = document.getElementById('taLoginEmail').value.trim().toLowerCase();
+      const pass = document.getElementById('taLoginPass').value;
       const msg = document.getElementById('taLoginMsg');
-      const match = config.tas.find(t => t.username === u && t.password === p && u !== "");
-      if(!match){
-        msg.innerHTML = `<div class="msg-inline err">اسم المستخدم أو كلمة السر غلط</div>`;
-        return;
-      }
+      if(!email || !pass){ msg.innerHTML = `<div class="msg-inline err">اكتب الإيميل وكلمة السر</div>`; return; }
+      const btn = document.getElementById('taLoginBtn');
+      btn.disabled = true; btn.textContent = "جاري الدخول...";
+      await loadTAs();
+      const hash = await hashPassword(pass);
+      const match = tas.find(t => t.email === email && t.password === hash);
+      btn.disabled = false; btn.textContent = "دخول";
+      if(!match){ msg.innerHTML = `<div class="msg-inline err">الإيميل أو كلمة السر غلط</div>`; return; }
       selectedTaId = match.id;
+      localStorage.setItem(LS_TA_KEY, match.id);
       render();
     };
     document.getElementById('taLoginBtn').onclick = doLogin;
-    document.getElementById('taPassword').addEventListener('keydown', e=>{
-      if(e.key==='Enter') doLogin();
-    });
-    return;
+    document.getElementById('taLoginPass').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
+  } else {
+    body.innerHTML = `
+      <h2 class="section-title">حساب جديد للمعيد</h2>
+      <p class="section-sub">اعمل حسابك، وبعدين الإدارة هتربطك بالمواد اللي بتدرّسها</p>
+      <div class="login-box">
+        <label style="text-align:right;">الاسم</label>
+        <input type="text" id="taSignName" placeholder="اسمك بالكامل">
+        <label style="text-align:right;">الإيميل</label>
+        <input type="text" id="taSignEmail" placeholder="example@email.com">
+        <label style="text-align:right;">كلمة السر</label>
+        <input type="password" id="taSignPass" placeholder="6 أحرف على الأقل">
+        <button class="btn" id="taSignBtn">إنشاء الحساب</button>
+        <div id="taSignMsg"></div>
+      </div>
+    `;
+    document.getElementById('taSignBtn').onclick = async ()=>{
+      const name = document.getElementById('taSignName').value.trim();
+      const email = document.getElementById('taSignEmail').value.trim().toLowerCase();
+      const pass = document.getElementById('taSignPass').value;
+      const msg = document.getElementById('taSignMsg');
+      if(!name || !email || !pass){ msg.innerHTML = `<div class="msg-inline err">لازم تملأ كل الخانات</div>`; return; }
+      if(!isValidEmail(email)){ msg.innerHTML = `<div class="msg-inline err">اكتب إيميل صحيح</div>`; return; }
+      if(pass.length < 6){ msg.innerHTML = `<div class="msg-inline err">كلمة السر لازم 6 أحرف على الأقل</div>`; return; }
+      const btn = document.getElementById('taSignBtn');
+      btn.disabled = true; btn.textContent = "جاري الإنشاء...";
+      await loadTAs();
+      if(tas.some(t=>t.email===email)){
+        msg.innerHTML = `<div class="msg-inline err">فيه حساب بالإيميل ده خلاص، جرب تسجل دخول</div>`;
+        btn.disabled = false; btn.textContent = "إنشاء الحساب";
+        return;
+      }
+      const hash = await hashPassword(pass);
+      const ta = { id: genId('t'), name, email, password: hash, courseIds: [], createdAt: new Date().toISOString() };
+      try{
+        await addTaDoc(ta);
+        tas.push(ta);
+        selectedTaId = ta.id;
+        localStorage.setItem(LS_TA_KEY, ta.id);
+        render();
+      }catch(e){
+        msg.innerHTML = `<div class="msg-inline err">حصل خطأ، حاول تاني</div>`;
+        btn.disabled = false; btn.textContent = "إنشاء الحساب";
+      }
+    };
   }
+}
 
-  const ta = config.tas.find(t=>t.id===selectedTaId);
+function renderTaDashboard(){
+  const ta = tas.find(t=>t.id===selectedTaId);
+  if(!ta){ selectedTaId=null; localStorage.removeItem(LS_TA_KEY); renderTaAuth(); return; }
+
   const myCourses = config.courses.filter(c=> ta.courseIds.includes(c.id));
   let myTickets = tickets.filter(t=>t.taId===selectedTaId);
   if(taFilterCourse) myTickets = myTickets.filter(t=>t.courseId===taFilterCourse);
@@ -597,9 +788,10 @@ function renderTA(){
   panel.innerHTML = `
     <div class="row-top" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
       <h2 class="section-title" style="margin:0;">أهلاً، ${esc(ta ? ta.name : '')}</h2>
-      <button class="btn secondary small" id="taLogout">تسجيل خروج</button>
+      <button class="btn secondary small" id="taLogout" style="margin-top:0;">تسجيل خروج</button>
     </div>
     <p class="section-sub">الأسئلة اللي وصلتلك من الطلاب</p>
+    ${ta.courseIds.length===0 ? `<div class="empty-state">لسه الإدارة ما ربطتكش بأي مادة، كلّمهم عشان يفعّلوا حسابك.</div>` : ''}
     <div class="toolbar-row">
       <div class="stats-row" style="margin-bottom:0;">
         <div class="stat"><b>${pending.length}</b>محتاجة رد</div>
@@ -617,13 +809,15 @@ function renderTA(){
     ${answered.length ? '<hr class="divider"><h2 class="section-title" style="font-size:15px;">اللي اتردّت خلاص</h2>' : ''}
     <div id="taTicketsAnswered"></div>
   `;
-  document.getElementById('taLogout').onclick = ()=>{ selectedTaId = null; taFilterCourse=""; render(); };
-  document.getElementById('taCourseFilter').onchange = (e)=>{ taFilterCourse = e.target.value; renderTA(); };
+  document.getElementById('taLogout').onclick = ()=>{
+    selectedTaId = null; localStorage.removeItem(LS_TA_KEY); taFilterCourse=""; render();
+  };
+  document.getElementById('taCourseFilter').onchange = (e)=>{ taFilterCourse = e.target.value; renderTaDashboard(); };
   document.getElementById('taRefreshBtn').onclick = async (e)=>{
     const b = e.currentTarget;
     b.classList.add('spinning');
     await loadTickets();
-    setTimeout(()=>{ renderTA(); }, 300);
+    setTimeout(()=>{ renderTaDashboard(); }, 300);
   };
 
   const pendWrap = document.getElementById('taTicketsPending');
@@ -639,7 +833,7 @@ function renderTA(){
   panel.querySelectorAll('[data-reply-for]').forEach(btn=>{
     btn.onclick = async ()=>{
       const tid = btn.dataset.replyFor;
-      const ta_ = tickets.find(x=>x.id===tid);
+      const t_ = tickets.find(x=>x.id===tid);
       const textarea = panel.querySelector(`textarea[data-reply-input="${tid}"]`);
       const val = textarea.value.trim();
       if(!val) return;
@@ -649,13 +843,13 @@ function renderTA(){
         status: "answered",
         repliedAt: new Date().toISOString()
       };
-      Object.assign(ta_, replyPatch);
+      Object.assign(t_, replyPatch);
       try{
-        await updateTicketDoc(ta_.id, replyPatch);
+        await updateTicketDoc(t_.id, replyPatch);
       }catch(e){
         console.error("reply save failed", e);
       }
-      renderTA();
+      renderTaDashboard();
     };
   });
 }
@@ -716,11 +910,13 @@ function renderAdmin(){
         <button class="btn secondary small" id="adminLogout" style="margin-top:0;">خروج</button>
       </div>
     </div>
-    <p class="section-sub">ضيف المواد والمعيدين، وحدد كل معيد بيدرّس أنهي مادة</p>
+    <p class="section-sub">ضيف المواد، والطلاب/المعيدين بيعملوا حساباتهم بنفسهم — دورك تربط كل معيد بالمواد اللي بيدرّسها</p>
     <div class="stats-row">
       <div class="stat"><b>${totalTickets}</b>إجمالي التذاكر</div>
       <div class="stat"><b>${pendingCount}</b>محتاجة رد</div>
       <div class="stat"><b>${answeredCount}</b>اتردّت</div>
+      <div class="stat"><b>${students.length}</b>طالب مسجّل</div>
+      <div class="stat"><b>${tas.length}</b>معيد مسجّل</div>
     </div>
 
     <div class="grid-2">
@@ -733,13 +929,9 @@ function renderAdmin(){
         <div id="coursesList" style="margin-top:14px;"></div>
       </div>
       <div>
-        <h2 class="section-title" style="font-size:15px;">المعيدين</h2>
-        <input type="text" id="newTaName" placeholder="اسم المعيد" style="margin-bottom:6px;">
-        <input type="text" id="newTaUsername" placeholder="اسم المستخدم (للدخول)" style="margin-bottom:6px;">
-        <input type="text" id="newTaPassword" placeholder="كلمة السر">
-        <button class="btn small" id="addTaBtn">إضافة معيد</button>
-        <div id="addTaMsg"></div>
-        <div id="tasList" style="margin-top:14px;"></div>
+        <h2 class="section-title" style="font-size:15px;">المعيدين المسجّلين</h2>
+        <p class="hint" style="margin-top:0;">المعيدين بيعملوا حساباتهم بنفسهم من صفحة "المعيد". هنا بس تحدد كل معيد بيدرّس أنهي مادة.</p>
+        <div id="tasList"></div>
       </div>
     </div>
   `;
@@ -747,7 +939,7 @@ function renderAdmin(){
   document.getElementById('adminRefreshBtn').onclick = async (e)=>{
     const b = e.currentTarget;
     b.classList.add('spinning');
-    await Promise.all([loadConfig(), loadTickets()]);
+    await Promise.all([loadConfig(), loadTickets(), loadTAs(), loadStudents()]);
     setTimeout(()=>{ renderAdmin(); }, 300);
   };
 
@@ -760,28 +952,6 @@ function renderAdmin(){
     await saveConfig();
     renderAdmin();
   };
-  document.getElementById('addTaBtn').onclick = async ()=>{
-    const nameInput = document.getElementById('newTaName');
-    const userInput = document.getElementById('newTaUsername');
-    const passInput = document.getElementById('newTaPassword');
-    const msg = document.getElementById('addTaMsg');
-    const name = nameInput.value.trim();
-    const username = userInput.value.trim();
-    const password = passInput.value;
-    if(!name || !username || !password){
-      msg.innerHTML = `<div class="msg-inline err">لازم تكتب الاسم واسم المستخدم وكلمة السر</div>`;
-      return;
-    }
-    if(config.tas.some(t=>t.username === username)){
-      msg.innerHTML = `<div class="msg-inline err">اسم المستخدم ده مستخدم قبل كده، اختار حاجة تانية</div>`;
-      return;
-    }
-    config.tas.push({ id: genId('t'), name, username, password, courseIds: [] });
-    nameInput.value = ""; userInput.value = ""; passInput.value = "";
-    msg.innerHTML = "";
-    await saveConfig();
-    renderAdmin();
-  };
 
   // courses list
   const coursesList = document.getElementById('coursesList');
@@ -789,7 +959,7 @@ function renderAdmin(){
     coursesList.innerHTML = `<div class="empty-state">لسه مفيش مواد</div>`;
   }else{
     coursesList.innerHTML = config.courses.map(c=>{
-      const taCount = config.tas.filter(t=>t.courseIds.includes(c.id)).length;
+      const taCount = tas.filter(t=>t.courseIds.includes(c.id)).length;
       return `
         <div class="list-item">
           <span class="name">${esc(c.name)} <span class="tag">${taCount} معيد</span></span>
@@ -803,8 +973,12 @@ function renderAdmin(){
         const c = config.courses.find(x=>x.id===cid);
         if(!confirm(`متأكد إنك عايز تمسح مادة "${c?c.name:''}"؟ هتتشال من كل المعيدين المرتبطين بيها.`)) return;
         config.courses = config.courses.filter(c=>c.id!==cid);
-        config.tas.forEach(t=> t.courseIds = t.courseIds.filter(id=>id!==cid));
-        await saveConfig();
+        const affected = tas.filter(t=>t.courseIds.includes(cid));
+        affected.forEach(t=> t.courseIds = t.courseIds.filter(id=>id!==cid));
+        try{
+          await saveConfig();
+          await Promise.all(affected.map(t=> updateTaDoc(t.id, { courseIds: t.courseIds })));
+        }catch(e){ console.error("course delete cascade failed", e); }
         renderAdmin();
       };
     });
@@ -812,18 +986,16 @@ function renderAdmin(){
 
   // tas list
   const tasList = document.getElementById('tasList');
-  if(config.tas.length===0){
-    tasList.innerHTML = `<div class="empty-state">لسه مفيش معيدين</div>`;
+  if(tas.length===0){
+    tasList.innerHTML = `<div class="empty-state">لسه مفيش معيدين عملوا حساب</div>`;
   }else{
-    tasList.innerHTML = config.tas.map(t=>`
+    tasList.innerHTML = tas.map(t=>`
       <div style="background:#fbf8ef;border:1px solid var(--paper-line);border-radius:7px;padding:10px 14px;margin-bottom:8px;">
         <div class="list-item" style="background:transparent;border:none;padding:0;margin-bottom:2px;">
           <span class="name">${esc(t.name)}</span>
           <button class="btn secondary small" data-del-ta="${t.id}" style="margin-top:0;">حذف</button>
         </div>
-        <div style="font-size:12px;color:#7a7050;margin-bottom:8px;">
-          دخول: <b>${esc(t.username)}</b> · كلمة السر: <b>${esc(t.password)}</b>
-        </div>
+        <div style="font-size:12px;color:#7a7050;margin-bottom:8px;">${esc(t.email)}</div>
         <div style="font-size:12.5px;color:#7a7050;margin-bottom:4px;">المواد اللي بيدرّسها:</div>
         ${config.courses.length===0 ? `<span class="hint">ضيف مواد الأول</span>` :
           config.courses.map(c=>`
@@ -839,20 +1011,24 @@ function renderAdmin(){
     tasList.querySelectorAll('[data-del-ta]').forEach(btn=>{
       btn.onclick = async ()=>{
         const tid = btn.dataset.delTa;
-        const t = config.tas.find(x=>x.id===tid);
+        const t = tas.find(x=>x.id===tid);
         if(!confirm(`متأكد إنك عايز تمسح المعيد "${t?t.name:''}"؟ مش هيقدر يدخل تاني.`)) return;
-        config.tas = config.tas.filter(t=>t.id!==tid);
-        await saveConfig();
+        try{
+          await deleteTaDoc(tid);
+          tas = tas.filter(t=>t.id!==tid);
+        }catch(e){ console.error("delete ta failed", e); }
         renderAdmin();
       };
     });
     tasList.querySelectorAll('input[type=checkbox]').forEach(chk=>{
       chk.onchange = async ()=>{
         const tid = chk.dataset.ta, cid = chk.dataset.course;
-        const t = config.tas.find(x=>x.id===tid);
+        const t = tas.find(x=>x.id===tid);
         if(chk.checked){ if(!t.courseIds.includes(cid)) t.courseIds.push(cid); }
         else{ t.courseIds = t.courseIds.filter(id=>id!==cid); }
-        await saveConfig();
+        try{
+          await updateTaDoc(tid, { courseIds: t.courseIds });
+        }catch(e){ console.error("update ta courses failed", e); }
       };
     });
   }
@@ -861,12 +1037,18 @@ function renderAdmin(){
 // ---------- boot ----------
 (async function init(){
   currentTab = getRole();
-  await Promise.all([loadConfig(), loadTickets()]);
+  await Promise.all([loadConfig(), loadTickets(), loadTAs(), loadStudents()]);
+
+  const savedStudentId = localStorage.getItem(LS_STUDENT_KEY);
+  if(savedStudentId && students.some(s=>s.id===savedStudentId)) selectedStudentId = savedStudentId;
+
+  const savedTaId = localStorage.getItem(LS_TA_KEY);
+  if(savedTaId && tas.some(t=>t.id===savedTaId)) selectedTaId = savedTaId;
+
   render();
 })();
 window.addEventListener('hashchange', ()=>{
   currentTab = getRole();
-  selectedTaId = null;
   adminAuthed = false;
   render();
 });
