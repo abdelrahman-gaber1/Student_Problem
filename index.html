@@ -240,6 +240,24 @@
 
   .toolbar-row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;}
   .filter-select{max-width:220px;}
+
+  .img-attach{
+    border:1.5px dashed var(--paper-line);border-radius:8px;
+    padding:10px 12px;margin-top:6px;background:#fbf8ef;
+  }
+  .img-attach input[type=file]{
+    font-family:'Tajawal',sans-serif;font-size:12.5px;width:100%;
+  }
+  .img-preview-wrap{margin-top:10px;position:relative;display:inline-block;}
+  .img-preview-wrap img{max-width:160px;max-height:120px;border-radius:6px;border:1px solid var(--paper-line);display:block;}
+  .img-remove-btn{
+    position:absolute;top:-8px;left:-8px;background:var(--red);color:#fff;
+    border:none;border-radius:50%;width:22px;height:22px;cursor:pointer;font-size:13px;line-height:1;
+  }
+  .ticket-image{
+    margin-top:10px;max-width:220px;max-height:170px;border-radius:7px;
+    border:1px solid var(--paper-line);cursor:zoom-in;display:block;
+  }
 </style>
 </head>
 <body>
@@ -275,6 +293,22 @@ const firebaseConfig = {
 const fbApp = initializeApp(firebaseConfig);
 const db = getFirestore(fbApp);
 
+const CLOUDINARY_CLOUD_NAME = "h1w7h9jc";
+const CLOUDINARY_UPLOAD_PRESET = "Student_Problem";
+const MAX_IMAGE_MB = 5;
+async function uploadImage(file){
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
+  const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`, {
+    method: 'POST',
+    body: formData
+  });
+  if(!res.ok) throw new Error('رفع الصورة فشل');
+  const data = await res.json();
+  return data.secure_url;
+}
+
 const ADMIN_PASSWORD = "admin123"; // غيّرها لو حبيت
 const LS_STUDENT_KEY = "tasupport_student_id";
 const LS_TA_KEY = "tasupport_ta_id";
@@ -291,6 +325,7 @@ let selectedTaId = null;
 let selectedStudentId = null;
 let adminAuthed = false;
 let taFilterCourse = "";
+let taReplyImageFiles = {}; // ticketId -> File (pending upload, attached to next reply)
 
 const panel = document.getElementById("panel");
 const ledgerStamp = document.getElementById("ledgerStamp");
@@ -370,6 +405,8 @@ function icon(name){
   };
   return icons[name] || '';
 }
+const YEAR_LABELS = { "1":"الفرقة الأولى", "2":"الفرقة الثانية", "3":"الفرقة الثالثة", "4":"الفرقة الرابعة" };
+function yearLabel(y){ return YEAR_LABELS[y] || "بدون سنة"; }
 
 // ---------- role routing (fixed by link, no switching) ----------
 function getRole(){
@@ -522,14 +559,20 @@ function renderStudentDashboard(){
       body.innerHTML = `<div class="empty-state">لسه مفيش مواد مضافة. لازم الإدارة تضيف المواد الأول.</div>`;
       return;
     }
+    let studentImageFile = null;
     body.innerHTML = `
       <h2 class="section-title">ابعت مشكلتك</h2>
       <p class="section-sub">اختار المادة والمعيد، واكتب مشكلتك بالتفصيل عشان يقدر يساعدك بسرعة</p>
 
+      <label>السنة الدراسية</label>
+      <select id="yearSelect">
+        <option value="">اختار السنة</option>
+        ${Object.entries(YEAR_LABELS).map(([v,l])=>`<option value="${v}">${l}</option>`).join('')}
+      </select>
+
       <label>المادة</label>
-      <select id="courseSelect">
-        <option value="">اختار المادة</option>
-        ${config.courses.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+      <select id="courseSelect" disabled>
+        <option value="">اختار السنة الأول</option>
       </select>
 
       <label>المعيد</label>
@@ -547,10 +590,34 @@ function renderStudentDashboard(){
       <textarea id="studentMsg" placeholder="اكتب مشكلتك بالتفصيل..."></textarea>
       <div class="char-counter" id="charCounter">0 حرف (لازم 15 على الأقل)</div>
 
+      <label>صورة (اختياري، مثلاً سكرين شوت للمشكلة)</label>
+      <div class="img-attach">
+        <input type="file" id="studentImgInput" accept="image/*">
+        <div id="studentImgPreview"></div>
+      </div>
+
       <button class="btn" id="submitTicket">ابعت المشكلة</button>
       <div id="submitMsgArea"></div>
       <div id="ticketResult"></div>
     `;
+
+    const imgInput = document.getElementById('studentImgInput');
+    imgInput.onchange = ()=>{
+      const f = imgInput.files[0];
+      if(!f) return;
+      if(!f.type.startsWith('image/')){ alert('الملف لازم يكون صورة'); imgInput.value=''; return; }
+      if(f.size > MAX_IMAGE_MB*1024*1024){ alert(`الصورة أكبر من ${MAX_IMAGE_MB} ميجا`); imgInput.value=''; return; }
+      studentImageFile = f;
+      const url = URL.createObjectURL(f);
+      document.getElementById('studentImgPreview').innerHTML = `
+        <div class="img-preview-wrap">
+          <img src="${url}">
+          <button type="button" class="img-remove-btn" id="removeStudentImgBtn">×</button>
+        </div>`;
+      document.getElementById('removeStudentImgBtn').onclick = ()=>{
+        studentImageFile = null; imgInput.value=''; document.getElementById('studentImgPreview').innerHTML='';
+      };
+    };
 
     const msgTextarea = document.getElementById('studentMsg');
     const charCounter = document.getElementById('charCounter');
@@ -560,8 +627,29 @@ function renderStudentDashboard(){
       charCounter.classList.toggle('ok', len >= 15);
     });
 
+    const yearSelect = document.getElementById('yearSelect');
     const courseSelect = document.getElementById('courseSelect');
     const taSelect = document.getElementById('taSelect');
+
+    yearSelect.onchange = ()=>{
+      const y = yearSelect.value;
+      taSelect.disabled = true;
+      taSelect.innerHTML = `<option value="">اختار المادة الأول</option>`;
+      if(!y){
+        courseSelect.disabled = true;
+        courseSelect.innerHTML = `<option value="">اختار السنة الأول</option>`;
+        return;
+      }
+      const yearCourses = config.courses.filter(c=>(c.year||"1")===y);
+      if(yearCourses.length===0){
+        courseSelect.disabled = true;
+        courseSelect.innerHTML = `<option value="">مفيش مواد في السنة دي حاليًا</option>`;
+      }else{
+        courseSelect.disabled = false;
+        courseSelect.innerHTML = `<option value="">اختار المادة</option>` +
+          yearCourses.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('');
+      }
+    };
 
     courseSelect.onchange = ()=>{
       const cid = courseSelect.value;
@@ -606,25 +694,36 @@ function renderStudentDashboard(){
         studentName: student.name,
         message: msg,
         urgency: urgency,
+        imageUrl: "",
         reply: "",
+        replyImageUrl: "",
         status: "pending",
         createdAt: new Date().toISOString(),
         repliedAt: null
       };
-      tickets.push(ticket);
       try{
+        if(studentImageFile){
+          btn.textContent = "جاري رفع الصورة...";
+          ticket.imageUrl = await uploadImage(studentImageFile);
+          btn.textContent = "جاري الإرسال...";
+        }
+        tickets.push(ticket);
         await addTicketDoc(ticket);
         document.getElementById('ticketResult').innerHTML = `
           <div class="code-display">
             <div>تم إرسال مشكلتك بنجاح ✅ تقدر تتابع الرد من تاب "مشاكلي"</div>
           </div>
         `;
-        courseSelect.value=""; taSelect.innerHTML=`<option value="">اختار المادة الأول</option>`; taSelect.disabled=true;
+        yearSelect.value=""; courseSelect.innerHTML=`<option value="">اختار السنة الأول</option>`; courseSelect.disabled=true;
+        taSelect.innerHTML=`<option value="">اختار المادة الأول</option>`; taSelect.disabled=true;
         document.getElementById('studentMsg').value="";
         document.getElementById('urgencySelect').value="normal";
         charCounter.textContent = "0 حرف (لازم 15 على الأقل)";
         charCounter.classList.remove('ok');
         msgArea.innerHTML = "";
+        studentImageFile = null;
+        imgInput.value = "";
+        document.getElementById('studentImgPreview').innerHTML = "";
       }catch(e){
         msgArea.innerHTML = `<div class="msg-inline err">حصل خطأ أثناء الإرسال، حاول تاني</div>`;
       }
@@ -665,7 +764,8 @@ function renderStudentDashboard(){
               <div class="stamp ${t.status==='answered'?'answered':''}">${t.status==='answered'?'تم الرد':'قيد الانتظار'}</div>
             </div>
             <div class="ticket-msg">${esc(t.message)}</div>
-            ${t.reply ? `<div class="ticket-reply"><b>رد المعيد:</b><br>${esc(t.reply)}</div>` : `<div class="hint">لسه المعيد ما ردش، حاول تحدّث الصفحة بعدين.</div>`}
+            ${t.imageUrl ? `<img src="${t.imageUrl}" class="ticket-image" onclick="window.open('${t.imageUrl}','_blank')" alt="صورة المشكلة">` : ''}
+            ${t.reply ? `<div class="ticket-reply"><b>رد المعيد:</b><br>${esc(t.reply)}${t.replyImageUrl ? `<br><img src="${t.replyImageUrl}" class="ticket-image" onclick="window.open('${t.replyImageUrl}','_blank')" alt="صورة الرد">` : ''}</div>` : `<div class="hint">لسه المعيد ما ردش، حاول تحدّث الصفحة بعدين.</div>`}
           </div>
         `;
       }).join('');
@@ -829,6 +929,28 @@ function renderTaDashboard(){
   const ansWrap = document.getElementById('taTicketsAnswered');
   ansWrap.innerHTML = answered.map(t=>taTicketCard(t)).join('');
 
+  // wire reply image attach inputs
+  panel.querySelectorAll('[data-reply-img-input]').forEach(input=>{
+    const tid = input.dataset.replyImgInput;
+    input.onchange = ()=>{
+      const f = input.files[0];
+      if(!f) return;
+      if(!f.type.startsWith('image/')){ alert('الملف لازم يكون صورة'); input.value=''; return; }
+      if(f.size > MAX_IMAGE_MB*1024*1024){ alert(`الصورة أكبر من ${MAX_IMAGE_MB} ميجا`); input.value=''; return; }
+      taReplyImageFiles[tid] = f;
+      const url = URL.createObjectURL(f);
+      const previewEl = panel.querySelector(`[data-reply-img-preview="${tid}"]`);
+      previewEl.innerHTML = `
+        <div class="img-preview-wrap">
+          <img src="${url}">
+          <button type="button" class="img-remove-btn" data-reply-img-remove="${tid}">×</button>
+        </div>`;
+      panel.querySelector(`[data-reply-img-remove="${tid}"]`).onclick = ()=>{
+        delete taReplyImageFiles[tid]; input.value=''; previewEl.innerHTML='';
+      };
+    };
+  });
+
   // wire reply buttons
   panel.querySelectorAll('[data-reply-for]').forEach(btn=>{
     btn.onclick = async ()=>{
@@ -841,10 +963,17 @@ function renderTaDashboard(){
       const replyPatch = {
         reply: val,
         status: "answered",
+        replyImageUrl: "",
         repliedAt: new Date().toISOString()
       };
-      Object.assign(t_, replyPatch);
       try{
+        const pendingFile = taReplyImageFiles[tid];
+        if(pendingFile){
+          btn.textContent = "جاري رفع الصورة...";
+          replyPatch.replyImageUrl = await uploadImage(pendingFile);
+          delete taReplyImageFiles[tid];
+        }
+        Object.assign(t_, replyPatch);
         await updateTicketDoc(t_.id, replyPatch);
       }catch(e){
         console.error("reply save failed", e);
@@ -866,10 +995,15 @@ function taTicketCard(t){
         <div class="stamp ${t.status==='answered'?'answered':''}">${t.status==='answered'?'تم الرد':'قيد الانتظار'}</div>
       </div>
       <div class="ticket-msg">${esc(t.message)}</div>
+      ${t.imageUrl ? `<img src="${t.imageUrl}" class="ticket-image" onclick="window.open('${t.imageUrl}','_blank')" alt="صورة المشكلة">` : ''}
       ${t.status==='answered'
-        ? `<div class="ticket-reply"><b>ردك:</b><br>${esc(t.reply)}</div>`
+        ? `<div class="ticket-reply"><b>ردك:</b><br>${esc(t.reply)}${t.replyImageUrl ? `<br><img src="${t.replyImageUrl}" class="ticket-image" onclick="window.open('${t.replyImageUrl}','_blank')" alt="صورة الرد">` : ''}</div>`
         : `<label style="margin-top:12px;">اكتب ردك</label>
            <textarea data-reply-input="${t.id}" placeholder="اكتب الرد هنا..."></textarea>
+           <div class="img-attach">
+             <input type="file" accept="image/*" data-reply-img-input="${t.id}">
+             <div data-reply-img-preview="${t.id}"></div>
+           </div>
            <button class="btn small" data-reply-for="${t.id}">ابعت الرد</button>`
       }
     </div>
@@ -922,7 +1056,11 @@ function renderAdmin(){
     <div class="grid-2">
       <div>
         <h2 class="section-title" style="font-size:15px;">المواد</h2>
-        <div style="display:flex;gap:8px;">
+        <label style="margin-top:0;">السنة الدراسية</label>
+        <select id="newCourseYear">
+          ${Object.entries(YEAR_LABELS).map(([v,l])=>`<option value="${v}">${l}</option>`).join('')}
+        </select>
+        <div style="display:flex;gap:8px;margin-top:8px;">
           <input type="text" id="newCourseName" placeholder="اسم المادة الجديدة">
           <button class="btn small" id="addCourseBtn">إضافة</button>
         </div>
@@ -945,26 +1083,35 @@ function renderAdmin(){
 
   document.getElementById('addCourseBtn').onclick = async ()=>{
     const input = document.getElementById('newCourseName');
+    const yearSelect = document.getElementById('newCourseYear');
     const name = input.value.trim();
     if(!name) return;
-    config.courses.push({ id: genId('c'), name });
+    config.courses.push({ id: genId('c'), name, year: yearSelect.value });
     input.value = "";
     await saveConfig();
     renderAdmin();
   };
 
-  // courses list
+  // courses list (grouped by year)
   const coursesList = document.getElementById('coursesList');
   if(config.courses.length===0){
     coursesList.innerHTML = `<div class="empty-state">لسه مفيش مواد</div>`;
   }else{
-    coursesList.innerHTML = config.courses.map(c=>{
-      const taCount = tas.filter(t=>t.courseIds.includes(c.id)).length;
+    const years = ["1","2","3","4"];
+    coursesList.innerHTML = years.map(y=>{
+      const yearCourses = config.courses.filter(c=>(c.year||"1")===y);
+      if(yearCourses.length===0) return '';
       return `
-        <div class="list-item">
-          <span class="name">${esc(c.name)} <span class="tag">${taCount} معيد</span></span>
-          <button class="btn secondary small" data-del-course="${c.id}">حذف</button>
-        </div>
+        <div style="font-size:12.5px;font-weight:700;color:#5b5138;margin:10px 0 6px;">${yearLabel(y)}</div>
+        ${yearCourses.map(c=>{
+          const taCount = tas.filter(t=>t.courseIds.includes(c.id)).length;
+          return `
+            <div class="list-item">
+              <span class="name">${esc(c.name)} <span class="tag">${taCount} معيد</span></span>
+              <button class="btn secondary small" data-del-course="${c.id}">حذف</button>
+            </div>
+          `;
+        }).join('')}
       `;
     }).join('');
     coursesList.querySelectorAll('[data-del-course]').forEach(btn=>{
