@@ -258,6 +258,36 @@
     margin-top:10px;max-width:220px;max-height:170px;border-radius:7px;
     border:1px solid var(--paper-line);cursor:zoom-in;display:block;
   }
+
+  .presence-badge{
+    display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;
+    padding:3px 10px;border-radius:12px;
+  }
+  .presence-badge.online{background:#dcecdf;color:var(--green-deep);}
+  .presence-badge.offline{background:#eee5d5;color:#8a7f5e;}
+  .presence-dot{width:8px;height:8px;border-radius:50%;display:inline-block;}
+  .presence-dot.online{background:#3f9d5f;}
+  .presence-dot.offline{background:#a99f80;}
+
+  .presence-toggle{
+    display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:700;
+    background:#fbf8ef;border:1.5px solid var(--paper-line);border-radius:20px;
+    padding:6px 14px;cursor:pointer;
+  }
+  .presence-toggle .dot{width:10px;height:10px;border-radius:50%;background:#a99f80;}
+  .presence-toggle.on .dot{background:#3f9d5f;}
+
+  .ta-row{
+    background:#fbf8ef;border:1.5px solid var(--paper-line);border-radius:8px;
+    padding:14px 16px;margin-bottom:12px;
+  }
+  .ta-row-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;}
+  .visit-request-card{
+    background:#fff;border:1px solid var(--paper-line);border-inline-start:4px solid var(--amber);
+    border-radius:7px;padding:10px 14px;margin-top:10px;font-size:13.5px;
+  }
+  .visit-request-card.approved{border-inline-start-color:var(--green);}
+  .visit-request-card.declined{border-inline-start-color:var(--red);}
 </style>
 </head>
 <body>
@@ -317,6 +347,7 @@ let config = { courses: [] };
 let tas = [];
 let students = [];
 let tickets = [];
+let visits = [];
 let currentTab = "student";
 let studentSubtab = "new";        // 'new' | 'mine'  (when logged in)
 let studentAuthMode = "login";    // 'login' | 'signup' (when logged out)
@@ -326,6 +357,7 @@ let selectedStudentId = null;
 let adminAuthed = false;
 let taFilterCourse = "";
 let taReplyImageFiles = {}; // ticketId -> File (pending upload, attached to next reply)
+let myVisitRequestIds = {}; // taId -> visit request id (this browser session, on the availability page)
 
 const panel = document.getElementById("panel");
 const ledgerStamp = document.getElementById("ledgerStamp");
@@ -371,6 +403,14 @@ async function loadStudents(){
   }catch(e){ console.error("loadStudents failed", e); }
 }
 async function addStudentDoc(student){ await setDoc(doc(db, "students", student.id), student); }
+async function loadVisits(){
+  try{
+    const snap = await getDocs(collection(db, "visits"));
+    visits = snap.docs.map(d => d.data());
+  }catch(e){ console.error("loadVisits failed", e); }
+}
+async function addVisitDoc(visit){ await setDoc(doc(db, "visits", visit.id), visit); }
+async function updateVisitDoc(visitId, patch){ await updateDoc(doc(db, "visits", visitId), patch); }
 
 // ---------- password hashing (SHA-256, client-side) ----------
 async function hashPassword(pw){
@@ -413,12 +453,14 @@ function getRole(){
   const h = location.hash.replace('#','').toLowerCase();
   if(h === 'ta') return 'ta';
   if(h === 'admin') return 'admin';
+  if(h === 'availability') return 'availability';
   return 'student';
 }
 const ROLE_INFO = {
-  student: { title:'سجل المتابعة الأكاديمي', sub:'بلّغ المعيد بمشكلتك، وتابع الرد من هنا', stamp:'بوابة الطلاب' },
-  ta:      { title:'بوابة المعيدين', sub:'شوف الأسئلة اللي بعتهالك الطلاب وردّ عليها', stamp:'بوابة المعيدين' },
-  admin:   { title:'لوحة الإدارة', sub:'إدارة المواد والمعيدين', stamp:'لوحة الإدارة' },
+  student:      { title:'سجل المتابعة الأكاديمي', sub:'بلّغ المعيد بمشكلتك، وتابع الرد من هنا', stamp:'بوابة الطلاب' },
+  ta:           { title:'بوابة المعيدين', sub:'شوف الأسئلة اللي بعتهالك الطلاب وردّ عليها', stamp:'بوابة المعيدين' },
+  admin:        { title:'لوحة الإدارة', sub:'إدارة المواد والمعيدين', stamp:'لوحة الإدارة' },
+  availability: { title:'تواجد المعيدين', sub:'شوف مين موجود دلوقتي، واطلب إذن تيجي', stamp:'صفحة التواجد' },
 };
 
 // ---------- render root ----------
@@ -430,6 +472,7 @@ function render(){
 
   if(currentTab === 'student') renderStudent();
   else if(currentTab === 'ta') renderTA();
+  else if(currentTab === 'availability') renderAvailability();
   else renderAdmin();
 }
 
@@ -773,9 +816,119 @@ function renderStudentDashboard(){
   }
 }
 
-// ===================== TA =====================
-function renderTA(){
+// ===================== AVAILABILITY (public page) =====================
+async function renderAvailability(){
+  panel.innerHTML = `<div class="empty-state">جاري التحميل…</div>`;
+  await Promise.all([loadTAs(), loadConfig(), loadVisits()]);
+  drawAvailability();
+}
+
+function drawAvailability(){
+  if(tas.length === 0){
+    panel.innerHTML = `<div class="empty-state">لسه مفيش معيدين مسجّلين</div>`;
+    return;
+  }
+  panel.innerHTML = `
+    <div class="toolbar-row">
+      <h2 class="section-title" style="margin:0;">مين موجود دلوقتي؟</h2>
+      <button class="refresh-btn" id="availRefreshBtn">${icon('refresh')} تحديث</button>
+    </div>
+    <p class="section-sub">اضغط "اطلب الإذن" جنب اسم المعيد المتواجد عشان تسأله تقدر تيجي الأوضة ولا لأ</p>
+    <div id="taRowsWrap"></div>
+  `;
+  document.getElementById('availRefreshBtn').onclick = async (e)=>{
+    const b = e.currentTarget;
+    b.classList.add('spinning');
+    await Promise.all([loadTAs(), loadVisits()]);
+    setTimeout(()=>{ drawAvailability(); }, 300);
+  };
+
+  const wrap = document.getElementById('taRowsWrap');
+  wrap.innerHTML = tas.map(t=>{
+    const myCourses = config.courses.filter(c=>t.courseIds.includes(c.id));
+    const isOnline = !!t.available;
+    const activeVisitId = myVisitRequestIds[t.id];
+    const activeVisit = activeVisitId ? visits.find(v=>v.id===activeVisitId) : null;
+    return `
+      <div class="ta-row">
+        <div class="ta-row-top">
+          <div>
+            <b>${esc(t.name)}</b>
+            ${myCourses.length ? myCourses.map(c=>`<span class="tag">${esc(c.name)}</span>`).join('') : ''}
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span class="presence-badge ${isOnline?'online':'offline'}">
+              <span class="presence-dot ${isOnline?'online':'offline'}"></span>
+              ${isOnline ? 'متواجد دلوقتي' : 'مش متواجد'}
+            </span>
+            ${isOnline && !activeVisit ? `<button class="btn small" data-ask-ta="${t.id}" style="margin-top:0;">اطلب الإذن</button>` : ''}
+          </div>
+        </div>
+        <div data-visit-form-wrap="${t.id}"></div>
+        ${activeVisit ? renderVisitStatus(activeVisit) : ''}
+      </div>
+    `;
+  }).join('');
+
+  wrap.querySelectorAll('[data-ask-ta]').forEach(btn=>{
+    btn.onclick = ()=>{
+      const tid = btn.dataset.askTa;
+      const formWrap = wrap.querySelector(`[data-visit-form-wrap="${tid}"]`);
+      formWrap.innerHTML = `
+        <div style="margin-top:10px;">
+          <input type="text" placeholder="اسمك" data-visit-name="${tid}" style="margin-bottom:6px;">
+          <input type="text" placeholder="ملاحظة (اختياري) مثلاً: سؤال سريع في تمرين 3" data-visit-note="${tid}">
+          <button class="btn small" data-send-visit="${tid}">ابعت الطلب</button>
+        </div>
+      `;
+      btn.style.display = 'none';
+      formWrap.querySelector(`[data-send-visit="${tid}"]`).onclick = async ()=>{
+        const nameInput = formWrap.querySelector(`[data-visit-name="${tid}"]`);
+        const noteInput = formWrap.querySelector(`[data-visit-note="${tid}"]`);
+        const name = nameInput.value.trim();
+        if(!name){ nameInput.focus(); return; }
+        const sendBtn = formWrap.querySelector(`[data-send-visit="${tid}"]`);
+        sendBtn.disabled = true; sendBtn.textContent = "جاري الإرسال...";
+        const ta = tas.find(x=>x.id===tid);
+        const visit = {
+          id: genId('v'),
+          taId: tid,
+          taName: ta ? ta.name : '',
+          studentName: name,
+          note: noteInput.value.trim(),
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+          respondedAt: null
+        };
+        try{
+          await addVisitDoc(visit);
+          visits.push(visit);
+          myVisitRequestIds[tid] = visit.id;
+          drawAvailability();
+        }catch(e){
+          console.error("send visit failed", e);
+          sendBtn.disabled = false; sendBtn.textContent = "ابعت الطلب";
+        }
+      };
+    };
+  });
+}
+
+function renderVisitStatus(v){
+  if(v.status === 'pending'){
+    return `<div class="visit-request-card">⏳ في انتظار رد المعيد... دوس "تحديث" فوق كل شوية تشوف الرد.</div>`;
+  }
+  if(v.status === 'approved'){
+    return `<div class="visit-request-card approved">✅ المعيد وافق، اتفضل تعالى!</div>`;
+  }
+  return `<div class="visit-request-card declined">❌ المعيد قال إنه مش متاح دلوقتي.</div>`;
+}
+
+
+async function renderTA(){
   if(!selectedTaId){ renderTaAuth(); return; }
+  panel.innerHTML = `<div class="empty-state">جاري التحميل…</div>`;
+  await loadVisits();
   renderTaDashboard();
 }
 
@@ -854,7 +1007,7 @@ function renderTaAuth(){
         return;
       }
       const hash = await hashPassword(pass);
-      const ta = { id: genId('t'), name, email, password: hash, courseIds: [], createdAt: new Date().toISOString() };
+      const ta = { id: genId('t'), name, email, password: hash, courseIds: [], available: false, createdAt: new Date().toISOString() };
       try{
         await addTaDoc(ta);
         tas.push(ta);
@@ -890,6 +1043,14 @@ function renderTaDashboard(){
       <h2 class="section-title" style="margin:0;">أهلاً، ${esc(ta ? ta.name : '')}</h2>
       <button class="btn secondary small" id="taLogout" style="margin-top:0;">تسجيل خروج</button>
     </div>
+    <div style="margin-bottom:14px;">
+      <button class="presence-toggle ${ta.available?'on':''}" id="presenceToggle">
+        <span class="dot"></span>
+        ${ta.available ? 'أنا متواجد الأوضة دلوقتي' : 'أنا مش متواجد دلوقتي'}
+      </button>
+    </div>
+    <div id="visitRequestsWrap"></div>
+    <hr class="divider">
     <p class="section-sub">الأسئلة اللي وصلتلك من الطلاب</p>
     ${ta.courseIds.length===0 ? `<div class="empty-state">لسه الإدارة ما ربطتكش بأي مادة، كلّمهم عشان يفعّلوا حسابك.</div>` : ''}
     <div class="toolbar-row">
@@ -912,11 +1073,75 @@ function renderTaDashboard(){
   document.getElementById('taLogout').onclick = ()=>{
     selectedTaId = null; localStorage.removeItem(LS_TA_KEY); taFilterCourse=""; render();
   };
+  document.getElementById('presenceToggle').onclick = async (e)=>{
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const newVal = !ta.available;
+    try{
+      await updateTaDoc(ta.id, { available: newVal });
+      ta.available = newVal;
+      renderTaDashboard();
+    }catch(err){ console.error("toggle presence failed", err); btn.disabled = false; }
+  };
+
+  const myVisits = visits.filter(v=>v.taId===selectedTaId).sort((a,b)=> new Date(b.createdAt)-new Date(a.createdAt));
+  const pendingVisits = myVisits.filter(v=>v.status==='pending');
+  const recentResolvedVisits = myVisits.filter(v=>v.status!=='pending').slice(0,4);
+  const visitsWrap = document.getElementById('visitRequestsWrap');
+  if(pendingVisits.length===0 && recentResolvedVisits.length===0){
+    visitsWrap.innerHTML = `<div class="empty-state">مفيش حد طالب يجي الأوضة دلوقتي</div>`;
+  }else{
+    visitsWrap.innerHTML = `
+      ${pendingVisits.length ? `<h2 class="section-title" style="font-size:14px;">طلبات حضور محتاجة ردّك</h2>` : ''}
+      ${pendingVisits.map(v=>`
+        <div class="visit-request-card">
+          <b>${esc(v.studentName)}</b> عايز يجي الأوضة${v.note ? ` — ${esc(v.note)}` : ''}
+          <div style="margin-top:8px;display:flex;gap:8px;">
+            <button class="btn small" data-visit-approve="${v.id}" style="margin-top:0;">موافق ✅</button>
+            <button class="btn secondary small" data-visit-decline="${v.id}" style="margin-top:0;">مش دلوقتي ❌</button>
+          </div>
+        </div>
+      `).join('')}
+      ${recentResolvedVisits.length ? `<h2 class="section-title" style="font-size:13px;margin-top:12px;">آخر الردود</h2>` : ''}
+      ${recentResolvedVisits.map(v=>`
+        <div class="visit-request-card ${v.status}">
+          <b>${esc(v.studentName)}</b> — ${v.status==='approved' ? 'وافقت عليه ✅' : 'اعتذرت عنه ❌'}
+        </div>
+      `).join('')}
+    `;
+    visitsWrap.querySelectorAll('[data-visit-approve]').forEach(btn=>{
+      btn.onclick = async ()=>{
+        const vid = btn.dataset.visitApprove;
+        const v = visits.find(x=>x.id===vid);
+        btn.disabled = true;
+        try{
+          const patch = { status:'approved', respondedAt: new Date().toISOString() };
+          await updateVisitDoc(vid, patch);
+          Object.assign(v, patch);
+          renderTaDashboard();
+        }catch(e){ console.error(e); btn.disabled=false; }
+      };
+    });
+    visitsWrap.querySelectorAll('[data-visit-decline]').forEach(btn=>{
+      btn.onclick = async ()=>{
+        const vid = btn.dataset.visitDecline;
+        const v = visits.find(x=>x.id===vid);
+        btn.disabled = true;
+        try{
+          const patch = { status:'declined', respondedAt: new Date().toISOString() };
+          await updateVisitDoc(vid, patch);
+          Object.assign(v, patch);
+          renderTaDashboard();
+        }catch(e){ console.error(e); btn.disabled=false; }
+      };
+    });
+  }
+
   document.getElementById('taCourseFilter').onchange = (e)=>{ taFilterCourse = e.target.value; renderTaDashboard(); };
   document.getElementById('taRefreshBtn').onclick = async (e)=>{
     const b = e.currentTarget;
     b.classList.add('spinning');
-    await loadTickets();
+    await Promise.all([loadTickets(), loadVisits()]);
     setTimeout(()=>{ renderTaDashboard(); }, 300);
   };
 
