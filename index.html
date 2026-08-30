@@ -478,8 +478,11 @@ function render(){
 
 // ===================== STUDENT =====================
 function renderStudent(){
-  if(!selectedStudentId){ renderStudentAuth(); return; }
+  if(!selectedStudentId){ stopPolling(); renderStudentAuth(); return; }
   renderStudentDashboard();
+  ensureNotificationPermission().then(granted=>{
+    if(granted) startStudentPolling(selectedStudentId);
+  });
 }
 
 function renderStudentAuth(){
@@ -590,7 +593,7 @@ function renderStudentDashboard(){
     <div id="studentBody"></div>
   `;
   document.getElementById('stuLogout').onclick = ()=>{
-    selectedStudentId = null; localStorage.removeItem(LS_STUDENT_KEY); render();
+    stopPolling(); selectedStudentId = null; localStorage.removeItem(LS_STUDENT_KEY); render();
   };
   document.getElementById('stNew').onclick = ()=>{ studentSubtab='new'; renderStudentDashboard(); };
   document.getElementById('stMine').onclick = ()=>{ studentSubtab='mine'; renderStudentDashboard(); };
@@ -926,10 +929,12 @@ function renderVisitStatus(v){
 
 
 async function renderTA(){
-  if(!selectedTaId){ renderTaAuth(); return; }
+  if(!selectedTaId){ stopPolling(); renderTaAuth(); return; }
   panel.innerHTML = `<div class="empty-state">جاري التحميل…</div>`;
   await loadVisits();
   renderTaDashboard();
+  const granted = await ensureNotificationPermission();
+  if(granted) startTaPolling(selectedTaId);
 }
 
 function renderTaAuth(){
@@ -1071,7 +1076,7 @@ function renderTaDashboard(){
     <div id="taTicketsAnswered"></div>
   `;
   document.getElementById('taLogout').onclick = ()=>{
-    selectedTaId = null; localStorage.removeItem(LS_TA_KEY); taFilterCourse=""; render();
+    stopPolling(); selectedTaId = null; localStorage.removeItem(LS_TA_KEY); taFilterCourse=""; render();
   };
   document.getElementById('presenceToggle').onclick = async (e)=>{
     const btn = e.currentTarget;
@@ -1406,6 +1411,53 @@ function renderAdmin(){
   }
 }
 
+// ---------- in-app notifications (works while the tab is open) ----------
+let notifyPollInterval = null;
+const POLL_MS = 20000;
+
+async function ensureNotificationPermission(){
+  if(!('Notification' in window)) return false;
+  if(Notification.permission === 'granted') return true;
+  if(Notification.permission === 'denied') return false;
+  try{
+    const perm = await Notification.requestPermission();
+    return perm === 'granted';
+  }catch(e){ return false; }
+}
+function showNotification(title, body){
+  if(!('Notification' in window) || Notification.permission !== 'granted') return;
+  try{ new Notification(title, { body }); }catch(e){ console.error(e); }
+}
+function stopPolling(){
+  if(notifyPollInterval){ clearInterval(notifyPollInterval); notifyPollInterval = null; }
+}
+function startTaPolling(taId){
+  if(notifyPollInterval) return;
+  notifyPollInterval = setInterval(async ()=>{
+    const before = new Set(tickets.filter(t=>t.taId===taId && t.status==='pending').map(t=>t.id));
+    await loadTickets();
+    const afterTickets = tickets.filter(t=>t.taId===taId && t.status==='pending');
+    const newOnes = afterTickets.filter(t=>!before.has(t.id));
+    if(newOnes.length){
+      newOnes.forEach(t=> showNotification('تذكرة جديدة 📩', `${t.studentName}: ${t.message.slice(0,60)}`));
+      if(selectedTaId===taId) renderTaDashboard();
+    }
+  }, POLL_MS);
+}
+function startStudentPolling(studentId){
+  if(notifyPollInterval) return;
+  notifyPollInterval = setInterval(async ()=>{
+    const before = new Set(tickets.filter(t=>t.studentId===studentId && t.status==='answered').map(t=>t.id));
+    await loadTickets();
+    const afterTickets = tickets.filter(t=>t.studentId===studentId && t.status==='answered');
+    const newOnes = afterTickets.filter(t=>!before.has(t.id));
+    if(newOnes.length){
+      newOnes.forEach(t=> showNotification('المعيد ردّ على مشكلتك ✅', t.reply.slice(0,60)));
+      if(selectedStudentId===studentId && studentSubtab==='mine') renderStudentDashboard();
+    }
+  }, POLL_MS);
+}
+
 // ---------- boot ----------
 (async function init(){
   currentTab = getRole();
@@ -1420,6 +1472,7 @@ function renderAdmin(){
   render();
 })();
 window.addEventListener('hashchange', ()=>{
+  stopPolling();
   currentTab = getRole();
   adminAuthed = false;
   render();
